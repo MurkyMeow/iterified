@@ -1,4 +1,3 @@
-import { Deferred } from './createDeferred.js';
 import { type MaybePromise } from './types/MaybePromise.js';
 
 export { createMulticastChannel, type MulticastChannel, type MulticastChannelIterator };
@@ -6,11 +5,18 @@ export { createMulticastChannel, type MulticastChannel, type MulticastChannelIte
 function createMulticastChannel<T>(): MulticastChannel<T> {
   let channelState = ChannelInternalState.ACTIVE;
   let channelErrorValue: unknown;
-  let sharedNextEventDeferred = new Deferred<void>();
   let listTail: LinkedListNode<T> = {
     item: undefined as any,
     next: undefined,
   };
+
+  let sharedWaiters: (() => void)[] = [];
+
+  function wakeAllShared() {
+    const waiters = sharedWaiters;
+    sharedWaiters = [];
+    for (const w of waiters) w();
+  }
 
   return {
     get isClosed() {
@@ -23,25 +29,27 @@ function createMulticastChannel<T>(): MulticastChannel<T> {
       }
       listTail.next = { item: value, next: undefined };
       listTail = listTail.next;
-      sharedNextEventDeferred.resolve();
-      sharedNextEventDeferred = new Deferred();
+      wakeAllShared();
     },
 
     close(): void {
       channelState = ChannelInternalState.CLOSED;
-      sharedNextEventDeferred.resolve();
-      sharedNextEventDeferred = new Deferred();
+      wakeAllShared();
     },
 
     error(errValue: unknown): void {
       channelState = ChannelInternalState.ERROR;
       channelErrorValue = errValue;
-      sharedNextEventDeferred.resolve();
-      sharedNextEventDeferred = new Deferred();
+      wakeAllShared();
     },
 
     [Symbol.asyncIterator](): MulticastChannelIterator<T> {
-      const ownNextEventDeferred = new Deferred<void>();
+      let ownWaiter: (() => void) | undefined;
+
+      function wakeOwn() {
+        if (ownWaiter) ownWaiter();
+      }
+
       let listHead = listTail;
       let isIteratorClosed = false;
 
@@ -52,7 +60,7 @@ function createMulticastChannel<T>(): MulticastChannel<T> {
 
         return() {
           isIteratorClosed = true;
-          ownNextEventDeferred.resolve();
+          wakeOwn();
           return { done: true, value: undefined };
         },
 
@@ -74,10 +82,10 @@ function createMulticastChannel<T>(): MulticastChannel<T> {
             throw channelErrorValue;
           }
 
-          await Promise.race([
-            ownNextEventDeferred.promise,
-            sharedNextEventDeferred.promise,
-          ]);
+          await new Promise<void>(resolve => {
+            ownWaiter = resolve;
+            sharedWaiters.push(resolve);
+          });
 
           return this.next();
         },
